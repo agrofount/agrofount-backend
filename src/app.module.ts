@@ -20,6 +20,7 @@ import { WalletModule } from './wallet/wallet.module';
 import { CreditFacilityModule } from './credit-facility/credit-facility.module';
 import { CityModule } from './city/city.module';
 import { StateModule } from './state/state.module';
+import { SupplierModule } from './supplier/supplier.module';
 import { CountryModule } from './country/country.module';
 import { ReviewModule } from './review/review.module';
 import { ProductLocationModule } from './product-location/product-location.module';
@@ -126,6 +127,7 @@ import { ComplaintsModule } from './complaints/complaints.module';
     CreditFacilityModule,
     CityModule,
     StateModule,
+    SupplierModule,
     CountryModule,
     ReviewModule,
     ProductLocationModule,

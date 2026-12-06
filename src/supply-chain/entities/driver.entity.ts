@@ -14,8 +14,9 @@ export class DriverEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
-  @Column()
-  name: string;
+  /** Optional: a driver auto-created from a phone number has no name yet. */
+  @Column({ type: 'varchar', nullable: true })
+  name: string | null;
 
   @Column({ unique: true })
   phone: string;

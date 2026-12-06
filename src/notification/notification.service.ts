@@ -651,6 +651,30 @@ export class NotificationService {
 
         return paymentSmsRes;
 
+      case MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION: {
+        const partialMessage = `Agrofount: we received ${params.amount} for order ${params.order_code}. Balance: ${params.balance}. Please pay the balance to complete your payment.`;
+        const partialSmsRes = await this.sendSmsMessage(
+          partialMessage,
+          recipient,
+          messageType,
+        );
+        await recordSms(partialMessage, partialSmsRes);
+
+        return partialSmsRes;
+      }
+
+      case MessageTypes.SHIPMENT_INITIATED: {
+        const shipmentMessage = `Agrofount: your order ${params.order_code} has been shipped. Tracking number: ${params.tracking_code}. Driver: ${params.courier_number}.`;
+        const shipmentSmsRes = await this.sendSmsMessage(
+          shipmentMessage,
+          recipient,
+          messageType,
+        );
+        await recordSms(shipmentMessage, shipmentSmsRes);
+
+        return shipmentSmsRes;
+      }
+
       case MessageTypes.ORDER_UPDATED_NOTIFICATION:
         const orderUpdateMessage = `Your order with code ${params.order?.code} has been updated.`;
         const orderUpdateSmsRes = await this.sendSmsMessage(
@@ -876,6 +900,8 @@ export class NotificationService {
       case MessageTypes.NEW_VOUCHER:
       case MessageTypes.REGISTRATION_SUCCESSFUL:
       case MessageTypes.PAYMENT_RECEIVED_NOTIFICATION:
+      case MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION:
+      case MessageTypes.SHIPMENT_INITIATED:
       case MessageTypes.ORDER_UPDATED_NOTIFICATION:
       case MessageTypes.PENDING_ORDER_REMINDER:
       case MessageTypes.UNVERIFIED_ACCOUNT_REMINDER:

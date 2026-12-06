@@ -716,7 +716,22 @@ export class OrderService {
       throw new ConflictException('You are not authorized to view this order');
     }
 
-    return plainToInstance(OrderEntity, order);
+    const payment = await this.paymentService.findByOrderId(id);
+    const amount = payment ? Number(payment.amount) : 0;
+    const amountPaid = payment ? Number(payment.amountPaid ?? 0) : 0;
+    return Object.assign(plainToInstance(OrderEntity, order), {
+      // Payment summary so a partially paid order shows what was received.
+      payment: payment
+        ? {
+            id: payment.id,
+            paymentStatus: payment.paymentStatus,
+            paymentMethod: payment.paymentMethod,
+            amount,
+            amountPaid,
+            balance: Math.max(0, Math.round((amount - amountPaid) * 100) / 100),
+          }
+        : null,
+    });
   }
 
   async update(
@@ -737,6 +752,14 @@ export class OrderService {
       ) {
         throw new ConflictException(
           'Paid orders require a refund before cancellation',
+        );
+      }
+      if (
+        updateOrderDto.status === OrderStatus.Cancelled &&
+        order.paymentStatus === PaymentStatus.Partial
+      ) {
+        throw new ConflictException(
+          'Partially paid orders cannot be cancelled until the payment is settled or refunded',
         );
       }
       order.status = updateOrderDto.status;
@@ -790,6 +813,11 @@ export class OrderService {
           'Paid orders require a refund before cancellation',
         );
       }
+      if (order.paymentStatus === PaymentStatus.Partial) {
+        throw new ConflictException(
+          'Partially paid orders cannot be cancelled until the payment is settled or refunded',
+        );
+      }
       this.assertOrderTransition(order.status, OrderStatus.Cancelled);
       order.status = OrderStatus.Cancelled;
       order.paymentStatus = PaymentStatus.Cancelled;
@@ -818,6 +846,14 @@ export class OrderService {
     this.assertOrderTransition(existing.status, OrderStatus.Cancelled);
 
     const payment = await this.paymentService.findByOrderId(id);
+    if (
+      existing.paymentStatus === PaymentStatus.Partial ||
+      payment?.paymentStatus === PaymentStatus.Partial
+    ) {
+      throw new ConflictException(
+        'Partially paid orders cannot be cancelled until the payment is settled or refunded',
+      );
+    }
     const isPaid =
       [PaymentStatus.Completed, PaymentStatus.RefundPending].includes(
         existing.paymentStatus,
