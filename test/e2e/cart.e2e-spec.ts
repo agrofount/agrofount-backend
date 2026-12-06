@@ -88,6 +88,11 @@ describe('Cart (e2e)', () => {
         role: 'cart-reader',
         permissions: [{ resource: 'carts', actions: ['read'] }],
       });
+      await request(http())
+        .post('/cart')
+        .set(user.auth)
+        .send(line(catalog.feed, 'kg', 10))
+        .expect(201);
       await request(http()).get('/cart/all').set(reader.auth).expect(200);
       await request(http())
         .get(`/cart/admin/${user.entity.id}`)
