@@ -54,7 +54,7 @@ export class CartController {
 
   @Get('all')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('read_carts')
   async getAllCarts(
     @Query('cursor') cursor = '0',
     @Query('limit') limit = '25',
@@ -70,7 +70,7 @@ export class CartController {
   // Declared before 'admin/:userId' so 'products' is not read as a user id.
   @Get('admin/products')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('read_carts')
   @ApiOperation({ summary: 'Search sellable product locations for a cart' })
   async searchProductsForAdmin(@Query() query: AdminCartProductSearchDto) {
     return {
@@ -85,7 +85,7 @@ export class CartController {
 
   @Get('admin/:userId')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('read_carts')
   @ApiOperation({ summary: 'View a customer cart as an admin' })
   async getCartForAdmin(@Param('userId') userId: string) {
     return {
@@ -97,7 +97,7 @@ export class CartController {
 
   @Post('admin/:userId')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('create_carts')
   @ApiOperation({ summary: 'Add an item to a customer cart as an admin' })
   async addCartLineForAdmin(
     @Param('userId', ParseUUIDPipe) userId: string,
@@ -113,7 +113,7 @@ export class CartController {
 
   @Put('admin/:userId')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('update_carts')
   @ApiOperation({ summary: 'Update or remove one line of a customer cart' })
   async updateCartLineForAdmin(
     @Param('userId', ParseUUIDPipe) userId: string,
@@ -129,7 +129,7 @@ export class CartController {
 
   @Delete('admin/:userId')
   @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
-  @RequiredPermissions('manage_carts')
+  @RequiredPermissions('delete_carts')
   @ApiOperation({ summary: 'Clear a customer cart as an admin' })
   async clearCartForAdmin(
     @Param('userId', ParseUUIDPipe) userId: string,

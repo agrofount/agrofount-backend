@@ -81,6 +81,23 @@ describe('Cart (e2e)', () => {
         .expect(403);
       await request(http()).get('/cart/all').set(withPerm.auth).expect(200);
     });
+
+    it('lets a read-only admin view carts but not change them', async () => {
+      const user = await createUser(t.app);
+      const reader = await createAdmin(t.app, {
+        role: 'cart-reader',
+        permissions: [{ resource: 'carts', actions: ['read'] }],
+      });
+      await request(http()).get('/cart/all').set(reader.auth).expect(200);
+      await request(http())
+        .get(`/cart/admin/${user.entity.id}`)
+        .set(reader.auth)
+        .expect(200);
+      await request(http())
+        .delete(`/cart/admin/${user.entity.id}`)
+        .set(reader.auth)
+        .expect(403);
+    });
   });
 
   describe('GET /cart', () => {

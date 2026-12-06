@@ -155,7 +155,7 @@ export class CartStartedNotifier implements OnModuleDestroy {
         where: { isVerified: true },
         relations: ['roles'],
       })
-    ).filter((admin) => this.canManageCarts(admin));
+    ).filter((admin) => this.canViewCarts(admin));
 
     await Promise.all(
       admins.map(async (admin) => {
@@ -184,15 +184,16 @@ export class CartStartedNotifier implements OnModuleDestroy {
     );
   }
 
-  /** Mirrors RolesGuard for the manage_carts permission. */
-  private canManageCarts(admin: AdminEntity): boolean {
+  /** Mirrors RolesGuard for read_carts, which manage_carts also covers. */
+  private canViewCarts(admin: AdminEntity): boolean {
     return (admin.roles || []).some(
       (role) =>
         role.name === 'superadmin' ||
         (role.permissions || []).some(
           (permission) =>
             permission.resource === 'carts' &&
-            permission.actions?.includes('manage'),
+            (permission.actions?.includes('read') ||
+              permission.actions?.includes('manage')),
         ),
     );
   }
