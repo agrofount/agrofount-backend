@@ -912,6 +912,244 @@ describe('Payment (e2e)', () => {
   });
 
   // ---------------------------------------------------------------------------
+  describe('partial bank transfer payments (admin)', () => {
+    let updater: Awaited<ReturnType<typeof createAdmin>>;
+    beforeAll(async () => {
+      updater = await adminWith(t.app, 'e2e_payment_partial_updater', [
+        { resource: 'payments', actions: ['update'] },
+      ]);
+    });
+    const bankTransfer = (amount = 10000) =>
+      pendingPayment(
+        { paymentMethod: PaymentMethod.BankTransfer, confirmTransfer: true },
+        amount,
+      );
+    const received = (id: string, body: any = {}, qs = '') =>
+      request(server)
+        .patch(`/payment/${id}/confirm-transfer-received${qs}`)
+        .set(updater.auth)
+        .send(body);
+    const outboxFor = async (payment: PaymentEntity, order: OrderEntity) => {
+      const rows = await t.dataSource.query(
+        `SELECT type, payload FROM "outbox_event"
+         WHERE payload::text LIKE $1 OR payload::text LIKE $2 OR payload::text LIKE $3`,
+        [`%${payment.id}%`, `%${payment.reference}%`, `%${order.code}%`],
+      );
+      return rows.map((r: any) => ({
+        type: r.type as string,
+        channel: r.payload.channel ?? 'EMAIL_CUSTOM',
+        messageType: r.payload.messageType as string,
+        payload: r.payload,
+      }));
+    };
+
+    it('records a partial payment and moves the order to confirmed with a partial status', async () => {
+      const { payment, order } = await bankTransfer();
+      const res = await received(payment.id, { amountPaid: 4000 }).expect(200);
+      expect(res.body.paymentStatus).toBe('partial');
+      const stored = await payments().findOneByOrFail({ id: payment.id });
+      expect(stored).toMatchObject({
+        paymentStatus: 'partial',
+        transferReceived: false,
+        amountPaidMinor: '400000',
+        completedAt: null,
+      });
+      expect(Number(stored.amountPaid)).toBe(4000);
+      const storedOrder = await orders().findOneByOrFail({ id: order.id });
+      expect(storedOrder.paymentStatus).toBe('partial');
+      expect(storedOrder.status).toBe(OrderStatus.Confirmed);
+    });
+
+    it('notifies the customer by email and SMS with the amount and balance', async () => {
+      const { payment, order } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      const events = await outboxFor(payment, order);
+      const email = events.find((e) => e.type === 'email.custom');
+      const sms = events.find((e) => e.channel === 'SMS');
+      expect(email.messageType).toBe(
+        MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION,
+      );
+      expect(email.payload.recipient.email).toBe('payer@agrofount.test');
+      expect(email.payload.textContent).toContain('NGN 4,000.00');
+      expect(email.payload.textContent).toContain('NGN 6,000.00');
+      expect(sms.messageType).toBe(
+        MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION,
+      );
+      expect(sms.payload.recipient.phoneNumber).toBe('+2348000000000');
+      expect(sms.payload.params).toMatchObject({
+        amount: 'NGN 4,000.00',
+        balance: 'NGN 6,000.00',
+        order_code: order.code,
+      });
+    });
+
+    it('completes the payment when the admin comes back, with no amount for the full balance', async () => {
+      const { payment, order } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      const res = await received(payment.id).expect(200);
+      expect(res.body.paymentStatus).toBe('completed');
+      const stored = await payments().findOneByOrFail({ id: payment.id });
+      expect(stored).toMatchObject({
+        paymentStatus: 'completed',
+        transferReceived: true,
+        amountPaidMinor: '1000000',
+      });
+      expect(stored.completedAt).toBeTruthy();
+      const storedOrder = await orders().findOneByOrFail({ id: order.id });
+      expect(storedOrder.paymentStatus).toBe('completed');
+      expect(storedOrder.status).toBe(OrderStatus.Confirmed);
+    });
+
+    it('sends the full-payment receipt by email and SMS', async () => {
+      const { payment, order } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      await received(payment.id).expect(200);
+      const full = (await outboxFor(payment, order)).filter(
+        (e) => e.messageType === MessageTypes.PAYMENT_RECEIVED_NOTIFICATION,
+      );
+      expect(full.map((e) => e.channel).sort()).toEqual(['EMAIL', 'SMS']);
+      expect(full.find((e) => e.channel === 'SMS').payload.params.amount).toBe(
+        'NGN 10,000.00',
+      );
+    });
+
+    it('accepts a further partial amount as a new running total', async () => {
+      const { payment } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      const res = await received(payment.id, { amountPaid: 7000 }).expect(200);
+      expect(res.body.paymentStatus).toBe('partial');
+      expect(
+        (await payments().findOneByOrFail({ id: payment.id })).amountPaidMinor,
+      ).toBe('700000');
+      const done = await received(payment.id, { amountPaid: 10000 }).expect(
+        200,
+      );
+      expect(done.body.paymentStatus).toBe('completed');
+    });
+
+    it('treats an amount equal to the amount due as full payment', async () => {
+      const { payment } = await bankTransfer();
+      const res = await received(payment.id, { amountPaid: 10000 }).expect(200);
+      expect(res.body.paymentStatus).toBe('completed');
+    });
+
+    it('does not double-count a repeated or lower total', async () => {
+      const { payment } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      await received(payment.id, { amountPaid: 4000 }).expect(400);
+      await received(payment.id, { amountPaid: 3000 }).expect(400);
+      expect(
+        (await payments().findOneByOrFail({ id: payment.id })).amountPaidMinor,
+      ).toBe('400000');
+    });
+
+    it.each([
+      ['more than the amount due', { amountPaid: 10000.01 }],
+      ['zero', { amountPaid: 0 }],
+      ['negative', { amountPaid: -5 }],
+      ['more than two decimals', { amountPaid: 100.123 }],
+      ['not a number', { amountPaid: 'lots' }],
+      ['an unknown field', { total: 5000 }],
+    ])('rejects an amount that is %s', async (_label, body) => {
+      const { payment } = await bankTransfer();
+      await received(payment.id, body).expect(400);
+      expect(
+        (await payments().findOneByOrFail({ id: payment.id })).paymentStatus,
+      ).toBe('pending');
+    });
+
+    it('only accepts an amount when confirming payment', async () => {
+      const { payment } = await bankTransfer();
+      await received(payment.id, { amountPaid: 100 }, '?status=failed').expect(
+        400,
+      );
+      await received(
+        payment.id,
+        { amountPaid: 100 },
+        '?status=cancelled',
+      ).expect(400);
+    });
+
+    it('cannot fail or cancel a partially paid transfer', async () => {
+      const { payment } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      await received(payment.id, {}, '?status=failed').expect(400);
+      await received(payment.id, {}, '?status=cancelled').expect(400);
+      expect(
+        (await payments().findOneByOrFail({ id: payment.id })).paymentStatus,
+      ).toBe('partial');
+    });
+
+    it('shows the amount received and balance on the admin order detail', async () => {
+      const { payment, order } = await bankTransfer();
+      const detail = () =>
+        request(server).get(`/order/admin/${order.id}`).set(superAdmin.auth);
+      expect((await detail().expect(200)).body.payment).toEqual({
+        id: payment.id,
+        paymentStatus: 'pending',
+        paymentMethod: 'bank_transfer',
+        amount: 10000,
+        amountPaid: 0,
+        balance: 10000,
+      });
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      expect((await detail().expect(200)).body.payment).toMatchObject({
+        paymentStatus: 'partial',
+        amount: 10000,
+        amountPaid: 4000,
+        balance: 6000,
+      });
+      await received(payment.id).expect(200);
+      expect((await detail().expect(200)).body.payment).toMatchObject({
+        paymentStatus: 'completed',
+        amountPaid: 10000,
+        balance: 0,
+      });
+    });
+
+    it('returns a null payment for an order with no payment record', async () => {
+      const order = await seedOrder(t.dataSource, customer.entity.id);
+      const res = await request(server)
+        .get(`/order/admin/${order.id}`)
+        .set(superAdmin.auth)
+        .expect(200);
+      expect(res.body.payment).toBeNull();
+    });
+
+    it('allows a partially paid order to be shipped', async () => {
+      const { payment, order } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      await request(server)
+        .post('/supply-chain/shipments')
+        .set(superAdmin.auth)
+        .send({ orderId: order.id, cost: 1000 })
+        .expect(201);
+    });
+
+    it('blocks cancelling a partially paid order every way', async () => {
+      const { payment, order } = await bankTransfer();
+      await received(payment.id, { amountPaid: 4000 }).expect(200);
+      await request(server)
+        .patch(`/order/${order.id}/cancel`)
+        .set(customer.auth)
+        .expect(409);
+      await request(server)
+        .patch(`/order/admin/${order.id}/cancel`)
+        .set(superAdmin.auth)
+        .send({ idempotencyKey: randomUUID(), reason: 'changed mind' })
+        .expect(409);
+      await request(server)
+        .put(`/order/${order.id}`)
+        .set(superAdmin.auth)
+        .send({ status: 'cancelled' })
+        .expect(409);
+      const stored = await orders().findOneByOrFail({ id: order.id });
+      expect(stored.status).toBe(OrderStatus.Confirmed);
+      expect(stored.paymentStatus).toBe('partial');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   describe('POST /payment/:id/refunds (admin)', () => {
     const refund = (id: string, body: any, auth: any = superAdmin.auth) =>
       request(server).post(`/payment/${id}/refunds`).set(auth).send(body);

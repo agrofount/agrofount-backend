@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { DriverEntity } from './entities/driver.entity';
 import { ShipmentEntity, ShipmentStatus } from './entities/shipment.entity';
 import { CreateShipmentDto } from './dto/create-shipment.dto';
@@ -29,6 +29,12 @@ import { UserEntity } from '../user/entities/user.entity';
 import { UserTypes } from '../auth/enums/role.enum';
 import { OutboxService } from '../outbox/outbox.service';
 import { OrderEntity } from '../order/entities/order.entity';
+import {
+  SupplierEntity,
+  SupplierStatus,
+} from '../supplier/entities/supplier.entity';
+import { UpdateDriverDto } from './dto/update-driver.dto';
+import { normalisePhone, toE164 } from '../leads/lead-phone.util';
 
 @Injectable()
 export class SupplyChainService {
@@ -79,6 +85,86 @@ export class SupplyChainService {
     return result;
   }
 
+  async updateDriver(id: string, dto: UpdateDriverDto) {
+    const driver = await this.driverRepo.findOne({ where: { id } });
+    if (!driver) throw new NotFoundException('Driver not found');
+    const { phone, ...rest } = dto;
+    if (phone !== undefined) {
+      const keys = this.driverPhoneKeys(phone);
+      const clash = await this.driverRepo.findOne({
+        where: { phone: In(keys) },
+        withDeleted: true,
+      });
+      if (clash && clash.id !== id) {
+        throw new ConflictException(
+          'Driver with this phone number already exists',
+        );
+      }
+      driver.phone = toE164(phone);
+    }
+    Object.assign(driver, rest);
+    return this.driverRepo.save(driver);
+  }
+
+  /** Every form a Nigerian number may be stored in, so 0803.., +234803.. and 803.. match. */
+  private driverPhoneKeys(raw: string): string[] {
+    const normalised = normalisePhone(raw);
+    if (normalised && /^234\d{10}$/.test(normalised)) {
+      return [
+        `+${normalised}`,
+        normalised,
+        `0${normalised.slice(3)}`,
+        normalised.slice(3),
+      ];
+    }
+    return [raw.trim()];
+  }
+
+  /**
+   * Finds the driver with this phone number or creates a bare record (phone
+   * only, plus a name when given) so the rest can be filled in later. Runs in
+   * the shipment transaction, and the insert ignores a concurrent duplicate
+   * so a race cannot abort the transaction.
+   */
+  private async findOrCreateDriverByPhone(
+    manager: EntityManager,
+    rawPhone: string,
+    name: string | undefined,
+    admin: AdminEntity,
+  ): Promise<DriverEntity> {
+    const repo = manager.getRepository(DriverEntity);
+    const keys = this.driverPhoneKeys(rawPhone);
+    let driver = await repo.findOne({
+      where: { phone: In(keys) },
+      withDeleted: true,
+    });
+    if (!driver) {
+      await repo
+        .createQueryBuilder()
+        .insert()
+        .values({
+          phone: toE164(rawPhone),
+          name: name || null,
+          createdBy: admin,
+        })
+        .orIgnore()
+        .execute();
+      driver = await repo.findOne({
+        where: { phone: In(keys) },
+        withDeleted: true,
+      });
+    }
+    if (driver.deletedAt) {
+      await repo.restore(driver.id);
+      driver.deletedAt = null;
+    }
+    if (name && !driver.name) {
+      driver.name = name;
+      await repo.update(driver.id, { name });
+    }
+    return driver;
+  }
+
   async softDeleteDriver(id: string) {
     const driver = await this.driverRepo.findOne({ where: { id } });
     if (!driver) throw new Error('Driver not found');
@@ -98,22 +184,57 @@ export class SupplyChainService {
 
   async createShipment(dto: CreateShipmentDto, user) {
     const { orderId, estimatedDeliveryDate, driverId, route, cost } = dto;
+    if (driverId && dto.driverPhone) {
+      throw new BadRequestException(
+        'Send either driverId or driverPhone, not both',
+      );
+    }
     const result = await this.dataSource.transaction(async (manager) => {
+      // Lock the order row alone: Postgres rejects FOR UPDATE on the nullable
+      // side of the outer join that loading the user relation would add.
       const order = await manager.getRepository(OrderEntity).findOne({
         where: { id: orderId },
-        relations: ['user'],
         lock: { mode: 'pessimistic_write' },
       });
       if (!order) throw new NotFoundException('Order not found');
       if ([OrderStatus.Pending, OrderStatus.Cancelled].includes(order.status)) {
         throw new ConflictException('Order is not ready for shipment');
       }
+      if (
+        await manager
+          .getRepository(ShipmentEntity)
+          .exists({ where: { orderId } })
+      ) {
+        throw new ConflictException('Order already has a shipment');
+      }
+      const customer = order.userId
+        ? await manager
+            .getRepository(UserEntity)
+            .findOne({ where: { id: order.userId } })
+        : null;
       let driver: DriverEntity | null = null;
       if (driverId) {
         driver = await manager.getRepository(DriverEntity).findOne({
           where: { id: driverId },
         });
         if (!driver) throw new NotFoundException('Driver not found');
+      } else if (dto.driverPhone) {
+        driver = await this.findOrCreateDriverByPhone(
+          manager,
+          dto.driverPhone,
+          dto.driverName,
+          user,
+        );
+      }
+      let supplier: SupplierEntity | null = null;
+      if (dto.supplierId) {
+        supplier = await manager
+          .getRepository(SupplierEntity)
+          .findOne({ where: { id: dto.supplierId } });
+        if (!supplier) throw new NotFoundException('Supplier not found');
+        if (supplier.status === SupplierStatus.SUSPENDED) {
+          throw new ConflictException('Supplier is suspended');
+        }
       }
       const shipmentRepo = manager.getRepository(ShipmentEntity);
       const shipment = await shipmentRepo.save(
@@ -121,6 +242,7 @@ export class SupplyChainService {
           orderId,
           order,
           driver,
+          supplier,
           trackingNumber: this.generateTrackingNumber(),
           route,
           cost,
@@ -130,23 +252,53 @@ export class SupplyChainService {
           status: driver ? ShipmentStatus.Assigned : ShipmentStatus.Pending,
         }),
       );
-      const outbox = await this.outboxService.create(
-        'notification.send',
-        {
-          channel: NotificationChannels.EMAIL,
-          recipient: { email: order.user.email, userId: order.userId },
-          messageType: MessageTypes.SHIPMENT_INITIATED,
-          params: {
-            username: order.user.username,
-            tracking_code: shipment.trackingNumber,
-            courier_number: driver?.phone || 'To be assigned',
+      // Email and SMS, whichever contact details exist. A guest order has no
+      // account but can still carry a phone number.
+      const email = customer?.email;
+      const smsPhone =
+        order.phoneNumber || customer?.contactPhone || customer?.phone;
+      const courierNumber = driver?.phone || 'To be assigned';
+      const outboxIds: string[] = [];
+      if (email) {
+        const event = await this.outboxService.create(
+          'notification.send',
+          {
+            channel: NotificationChannels.EMAIL,
+            recipient: { email, userId: customer.id },
+            messageType: MessageTypes.SHIPMENT_INITIATED,
+            params: {
+              username: customer.username,
+              tracking_code: shipment.trackingNumber,
+              courier_number: courierNumber,
+            },
           },
-        },
-        manager,
-      );
-      return { shipment, outboxId: outbox.id };
+          manager,
+        );
+        outboxIds.push(event.id);
+      }
+      if (smsPhone) {
+        const event = await this.outboxService.create(
+          'notification.send',
+          {
+            channel: NotificationChannels.SMS,
+            recipient: { phoneNumber: smsPhone, userId: order.userId },
+            messageType: MessageTypes.SHIPMENT_INITIATED,
+            params: {
+              userId: order.userId,
+              order_code: order.code,
+              tracking_code: shipment.trackingNumber,
+              courier_number: courierNumber,
+            },
+          },
+          manager,
+        );
+        outboxIds.push(event.id);
+      }
+      return { shipment, outboxIds };
     });
-    await this.outboxService.dispatch(result.outboxId);
+    await Promise.allSettled(
+      result.outboxIds.map((id) => this.outboxService.dispatch(id)),
+    );
     return result.shipment;
   }
 
@@ -169,7 +321,7 @@ export class SupplyChainService {
       },
       defaultLimit: 25,
       maxLimit: 500,
-      relations: ['order', 'order.user', 'driver'],
+      relations: ['order', 'order.user', 'driver', 'supplier'],
     };
 
     const result = await paginate(query, this.shipmentRepo, paginationOptions);
@@ -231,7 +383,7 @@ export class SupplyChainService {
     }
     return this.shipmentRepo.find({
       where: { order: { id: orderId } },
-      relations: ['driver', 'order'],
+      relations: ['driver', 'supplier', 'order'],
     });
   }
 

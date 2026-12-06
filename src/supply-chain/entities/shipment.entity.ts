@@ -11,6 +11,7 @@ import {
 import { OrderEntity } from '../../order/entities/order.entity';
 import { DriverEntity } from './driver.entity';
 import { AdminEntity } from '../../admins/entities/admin.entity';
+import { SupplierEntity } from '../../supplier/entities/supplier.entity';
 
 export enum ShipmentStatus {
   Pending = 'pending',
@@ -36,6 +37,13 @@ export class ShipmentEntity {
 
   @ManyToOne(() => DriverEntity, { nullable: true, onDelete: 'SET NULL' })
   driver: DriverEntity;
+
+  @ManyToOne(() => SupplierEntity, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({
+    name: 'supplierId',
+    foreignKeyConstraintName: 'FK_shipment_supplier',
+  })
+  supplier: SupplierEntity | null;
 
   @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true })
   cost: number;

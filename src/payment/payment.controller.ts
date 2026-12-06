@@ -24,6 +24,7 @@ import { CurrentUser } from '../utils/decorators/current-user.decorator';
 import { UserEntity } from '../user/entities/user.entity';
 import { PaymentStatus } from './enum/payment.enum';
 import { CreateRefundDto } from './dto/create-refund.dto';
+import { ConfirmTransferReceivedDto } from './dto/confirm-transfer-received.dto';
 import { AdminEntity } from '../admins/entities/admin.entity';
 import { StepUpGuard } from '../auth/guards/step-up.guard';
 
@@ -92,9 +93,14 @@ export class PaymentController {
       new ParseEnumPipe(PaymentStatus),
     )
     status: PaymentStatus,
+    @Body() body: ConfirmTransferReceivedDto,
   ) {
     this.logger.log('Confirming transfer received');
-    return this.paymentService.confirmTransferReceived(id, status);
+    return this.paymentService.confirmTransferReceived(
+      id,
+      status,
+      body?.amountPaid,
+    );
   }
 
   @Post(':id/refunds')

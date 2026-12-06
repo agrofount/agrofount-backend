@@ -167,7 +167,18 @@ export class PaymentService {
     return updatedPayment;
   }
 
-  async confirmTransferReceived(paymentId: string, status?: PaymentStatus) {
+  /**
+   * Admin decision on a bank transfer. `amountPaid` is the total received so
+   * far: below the amount due it records a partial payment (the order is
+   * confirmed so it can ship, and the admin comes back to confirm the rest);
+   * at the amount due, or omitted, the payment completes. Sending the same
+   * total twice is rejected, so a retried request cannot double-count.
+   */
+  async confirmTransferReceived(
+    paymentId: string,
+    status?: PaymentStatus,
+    amountPaid?: number,
+  ) {
     if (
       ![
         PaymentStatus.Completed,
@@ -176,6 +187,11 @@ export class PaymentService {
       ].includes(status)
     ) {
       throw new BadRequestException('Invalid bank transfer decision');
+    }
+    if (amountPaid !== undefined && status !== PaymentStatus.Completed) {
+      throw new BadRequestException(
+        'An amount can only be sent when confirming payment',
+      );
     }
     const result = await this.dataSource.transaction(async (manager) => {
       const repository = manager.getRepository(PaymentEntity);
@@ -188,20 +204,50 @@ export class PaymentService {
       if (lockedPayment.paymentMethod !== PaymentMethod.BankTransfer) {
         throw new BadRequestException('Payment method is not Bank Transfer');
       }
-      if (lockedPayment.paymentStatus !== PaymentStatus.Pending) {
-        throw new BadRequestException('Payment status is not Pending');
+      const wasPartial = lockedPayment.paymentStatus === PaymentStatus.Partial;
+      if (
+        lockedPayment.paymentStatus !== PaymentStatus.Pending &&
+        !(wasPartial && status === PaymentStatus.Completed)
+      ) {
+        throw new BadRequestException(
+          wasPartial
+            ? 'A partially paid transfer can only be confirmed as paid'
+            : 'Payment status is not Pending',
+        );
       }
       if (lockedPayment.transferReceived) {
         throw new BadRequestException('Transfer already received');
       }
 
-      lockedPayment.paymentStatus = status;
+      const dueMinor = BigInt(this.paymentAmountMinor(lockedPayment));
+      const recordedMinor = wasPartial
+        ? BigInt(lockedPayment.amountPaidMinor || 0)
+        : 0n;
+      let totalMinor = dueMinor;
+      if (status === PaymentStatus.Completed && amountPaid !== undefined) {
+        totalMinor = this.toMinor(amountPaid);
+        if (totalMinor > dueMinor) {
+          throw new BadRequestException(
+            'Amount paid is more than the amount due',
+          );
+        }
+        if (totalMinor <= recordedMinor) {
+          throw new BadRequestException(
+            'Amount paid must be more than the amount already recorded',
+          );
+        }
+      }
+      const isPartial =
+        status === PaymentStatus.Completed && totalMinor < dueMinor;
+
+      lockedPayment.paymentStatus = isPartial ? PaymentStatus.Partial : status;
       lockedPayment.confirmTransfer = status === PaymentStatus.Completed;
-      lockedPayment.transferReceived = status === PaymentStatus.Completed;
+      lockedPayment.transferReceived =
+        status === PaymentStatus.Completed && !isPartial;
       if (status === PaymentStatus.Completed) {
-        lockedPayment.amountPaid = Number(lockedPayment.amount);
-        lockedPayment.amountPaidMinor = this.paymentAmountMinor(lockedPayment);
-        lockedPayment.completedAt = new Date();
+        lockedPayment.amountPaid = Number(totalMinor) / 100;
+        lockedPayment.amountPaidMinor = totalMinor.toString();
+        lockedPayment.completedAt = isPartial ? null : new Date();
       }
       const savedPayment = await repository.save(lockedPayment);
       const orderRepository = manager.getRepository(OrderEntity);
@@ -209,7 +255,7 @@ export class PaymentService {
         where: { id: lockedPayment.orderId },
       });
       if (!order) throw new NotFoundException('Order not found');
-      order.paymentStatus = status;
+      order.paymentStatus = savedPayment.paymentStatus;
       if (
         status === PaymentStatus.Completed &&
         order.status === OrderStatus.Pending
@@ -217,46 +263,126 @@ export class PaymentService {
         order.status = OrderStatus.Confirmed;
       }
       await orderRepository.save(order);
-      if (status === PaymentStatus.Completed) {
-        await this.inventoryService.commitOrder(order.id, manager);
-      } else {
-        await this.inventoryService.releaseOrder(order.id, manager);
+      if (!isPartial) {
+        if (status === PaymentStatus.Completed) {
+          await this.inventoryService.commitOrder(order.id, manager);
+        } else {
+          await this.inventoryService.releaseOrder(order.id, manager);
+        }
       }
 
-      let outboxId: string | null = null;
+      const outboxIds: string[] = [];
       if (status === PaymentStatus.Completed) {
-        const event = await this.outboxService.create(
-          'notification.send',
-          {
-            channel: savedPayment.email
-              ? NotificationChannels.EMAIL
-              : NotificationChannels.SMS,
-            recipient: savedPayment.email
-              ? { email: savedPayment.email, userId: savedPayment.userId }
-              : {
-                  phoneNumber: savedPayment.phone,
-                  userId: savedPayment.userId,
-                },
-            messageType: MessageTypes.PAYMENT_RECEIVED_NOTIFICATION,
-            params: {
-              amount: savedPayment.amount,
-              payment_id: savedPayment.id,
-              reference: savedPayment.reference,
-            },
-          },
-          manager,
+        outboxIds.push(
+          ...(await this.queuePaymentReceipts(manager, {
+            payment: savedPayment,
+            orderCode: order.code,
+            paidMinor: totalMinor,
+            dueMinor,
+            partial: isPartial,
+          })),
         );
-        outboxId = event.id;
       }
-      return { payment: savedPayment, outboxId };
+      return { payment: savedPayment, outboxIds, isPartial };
     });
 
-    if (status === PaymentStatus.Completed) {
-      if (result.outboxId) await this.outboxService.dispatch(result.outboxId);
+    if (result.outboxIds.length) {
+      await Promise.allSettled(
+        result.outboxIds.map((id) => this.outboxService.dispatch(id)),
+      );
+    }
+    if (status === PaymentStatus.Completed && !result.isPartial) {
       await this.processReferralCommission(result.payment.id);
     }
 
     return result.payment;
+  }
+
+  /**
+   * Queues the customer's receipt by email and SMS, whichever contact details
+   * exist. Runs in the caller's transaction so the receipt is only sent if the
+   * payment change commits.
+   */
+  private async queuePaymentReceipts(
+    manager: EntityManager,
+    ctx: {
+      payment: PaymentEntity;
+      orderCode: string;
+      paidMinor: bigint;
+      dueMinor: bigint;
+      partial: boolean;
+    },
+  ): Promise<string[]> {
+    const { payment, orderCode, paidMinor, dueMinor, partial } = ctx;
+    const user = payment.userId
+      ? await manager
+          .getRepository(UserEntity)
+          .findOne({ where: { id: payment.userId } })
+      : null;
+    const email = payment.email || user?.email;
+    const phone = payment.phone || user?.contactPhone || user?.phone;
+    const paid = this.formatNaira(paidMinor);
+    const balance = this.formatNaira(dueMinor - paidMinor);
+    const ids: string[] = [];
+
+    if (email) {
+      const event = partial
+        ? await this.outboxService.create(
+            'email.custom',
+            {
+              recipient: { email, userId: payment.userId },
+              subject: `We received your payment of ${paid}`,
+              htmlContent: `<p>Hello,</p><p>We have received ${paid} towards your Agrofount order <strong>${orderCode}</strong>.</p><p>Outstanding balance: <strong>${balance}</strong>. Please pay the balance to complete your payment.</p><p>Thank you for shopping with Agrofount.</p>`,
+              textContent: `We have received ${paid} towards your Agrofount order ${orderCode}. Outstanding balance: ${balance}. Please pay the balance to complete your payment. Thank you for shopping with Agrofount.`,
+              messageType: MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION,
+            },
+            manager,
+          )
+        : await this.outboxService.create(
+            'notification.send',
+            {
+              channel: NotificationChannels.EMAIL,
+              recipient: { email, userId: payment.userId },
+              messageType: MessageTypes.PAYMENT_RECEIVED_NOTIFICATION,
+              params: {
+                amount: payment.amount,
+                payment_id: payment.id,
+                reference: payment.reference,
+              },
+            },
+            manager,
+          );
+      ids.push(event.id);
+    }
+    if (phone) {
+      const event = await this.outboxService.create(
+        'notification.send',
+        {
+          channel: NotificationChannels.SMS,
+          recipient: { phoneNumber: phone, userId: payment.userId },
+          messageType: partial
+            ? MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION
+            : MessageTypes.PAYMENT_RECEIVED_NOTIFICATION,
+          params: {
+            userId: payment.userId,
+            amount: partial ? paid : this.formatNaira(dueMinor),
+            balance,
+            order_code: orderCode,
+          },
+        },
+        manager,
+      );
+      ids.push(event.id);
+    }
+    return ids;
+  }
+
+  private formatNaira(minor: bigint): string {
+    const naira = Number(minor) / 100;
+    return `NGN ${naira.toLocaleString('en-NG', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   }
 
   async processPayment(

@@ -7,6 +7,11 @@ import { adminWith, powerlessAdmin, seedOrder } from './g4/factories';
 import { OrderStatus } from '../../src/order/enums/order.enum';
 import { DriverEntity } from '../../src/supply-chain/entities/driver.entity';
 import {
+  SupplierEntity,
+  SupplierStatus,
+  SupplierType,
+} from '../../src/supplier/entities/supplier.entity';
+import {
   ShipmentEntity,
   ShipmentStatus,
 } from '../../src/supply-chain/entities/shipment.entity';
@@ -284,6 +289,57 @@ describe('Supply chain (e2e)', () => {
     });
   });
 
+  describe('PATCH /supply-chain/drivers/:id', () => {
+    const patch = (id: string, body: any, auth = superAdmin.auth) =>
+      request(server).patch(`/supply-chain/drivers/${id}`).set(auth).send(body);
+
+    it('fills in the details of a phone-only driver', async () => {
+      const driver = await seedDriver({ name: null });
+      const res = await patch(driver.id, {
+        name: ' Ade Driver ',
+        licenseNumber: 'ABC123',
+        mainLocation: 'Lagos',
+        available: true,
+      }).expect(200);
+      expect(res.body).toMatchObject({
+        id: driver.id,
+        name: 'Ade Driver',
+        licenseNumber: 'ABC123',
+        mainLocation: 'Lagos',
+        available: true,
+        phone: driver.phone,
+      });
+    });
+
+    it('changes the phone, and 409s when another driver has it', async () => {
+      const a = await seedDriver();
+      const b = await seedDriver({ phone: '+2348039998888' });
+      await patch(a.id, { phone: '08039998888' }).expect(409);
+      const res = await patch(a.id, { phone: '08040001111' }).expect(200);
+      expect(res.body.phone).toBe('+2348040001111');
+      await patch(b.id, { phone: '+2348039998888' }).expect(200);
+    });
+
+    it('rejects bad input, unknown ids and missing permission', async () => {
+      const driver = await seedDriver();
+      await patch(driver.id, { phone: '123' }).expect(400);
+      await patch(driver.id, { available: 'yes' }).expect(400);
+      await patch(driver.id, { createdAt: 'x' }).expect(400);
+      await patch(randomUUID(), { name: 'x' }).expect(404);
+      await patch('not-a-uuid', { name: 'x' }).expect(400);
+      await patch(driver.id, { name: 'x' }, noPerms.auth).expect(403);
+      const reader = await adminWith(t.app, 'e2e_driver_read_only', [
+        { resource: 'drivers', actions: ['read'] },
+      ]);
+      await patch(driver.id, { name: 'x' }, reader.auth).expect(403);
+      await patch(driver.id, { name: 'x' }, customer.auth).expect(401);
+      await request(server)
+        .patch(`/supply-chain/drivers/${driver.id}`)
+        .send({ name: 'x' })
+        .expect(401);
+    });
+  });
+
   describe('DELETE /supply-chain/drivers/:id', () => {
     it('soft deletes the driver', async () => {
       const driver = await seedDriver();
@@ -342,12 +398,6 @@ describe('Supply chain (e2e)', () => {
   });
 
   describe('POST /supply-chain/shipments', () => {
-    // BUG (affects every test marked it.failing in this block):
-    // src/supply-chain/supply-chain.service.ts:102-106 loads the order with
-    // `relations: ['user']` and a pessimistic_write lock. Orders.user is a
-    // nullable relation, so TypeORM emits a LEFT JOIN and Postgres rejects it
-    // ("FOR UPDATE cannot be applied to the nullable side of an outer join").
-    // POST /supply-chain/shipments therefore always answers 500.
     const post = (body: any, auth = superAdmin.auth) =>
       request(server).post('/supply-chain/shipments').set(auth).send(body);
     const body = (orderId: string, overrides: Record<string, any> = {}) => ({
@@ -371,11 +421,11 @@ describe('Supply chain (e2e)', () => {
       expect(await shipments().count({ where: { orderId: order.id } })).toBe(0);
     });
 
-    it.failing('returns 404 for an unknown order', async () => {
+    it('returns 404 for an unknown order', async () => {
       await post(body(randomUUID())).expect(404);
     });
 
-    it.failing.each([OrderStatus.Pending, OrderStatus.Cancelled])(
+    it.each([OrderStatus.Pending, OrderStatus.Cancelled])(
       'returns 409 when the order is %s',
       async (status) => {
         const order = await confirmedOrder(customer.entity.id, status);
@@ -386,18 +436,13 @@ describe('Supply chain (e2e)', () => {
       },
     );
 
-    it.failing(
-      'returns 404 for an unknown driver and creates nothing',
-      async () => {
-        const order = await confirmedOrder();
-        await post(body(order.id, { driverId: randomUUID() })).expect(404);
-        expect(await shipments().count({ where: { orderId: order.id } })).toBe(
-          0,
-        );
-      },
-    );
+    it('returns 404 for an unknown driver and creates nothing', async () => {
+      const order = await confirmedOrder();
+      await post(body(order.id, { driverId: randomUUID() })).expect(404);
+      expect(await shipments().count({ where: { orderId: order.id } })).toBe(0);
+    });
 
-    it.failing('creates a pending shipment without a driver', async () => {
+    it('creates a pending shipment without a driver', async () => {
       const order = await confirmedOrder();
       const res = await post(
         body(order.id, {
@@ -419,54 +464,304 @@ describe('Supply chain (e2e)', () => {
       expect(stored.driver).toBeNull();
       expect(stored.createdBy.id).toBe(superAdmin.entity.id);
       expect(stored.shippingAddress).toMatchObject({ city: 'Ikeja' });
-      expect(new Date(stored.estimatedDeliveryDate).toISOString()).toContain(
-        '2030-01-15',
-      );
+      const eta = new Date(stored.estimatedDeliveryDate);
+      expect([eta.getFullYear(), eta.getMonth(), eta.getDate()]).toEqual([
+        2030, 0, 15,
+      ]);
     });
 
-    it.failing(
-      'creates an assigned shipment when a driver is supplied and queues the customer notification',
-      async () => {
+    it('creates an assigned shipment when a driver is supplied and queues the customer notification', async () => {
+      const order = await confirmedOrder();
+      const driver = await seedDriver();
+      const res = await post(body(order.id, { driverId: driver.id })).expect(
+        201,
+      );
+      expect(res.body.status).toBe('assigned');
+      const stored = await shipments().findOneOrFail({
+        where: { id: res.body.id },
+        relations: ['driver'],
+      });
+      expect(stored.driver.id).toBe(driver.id);
+      const outbox = await t.dataSource.query(
+        `SELECT payload FROM "outbox_event" WHERE "type" = 'notification.send'`,
+      );
+      expect(JSON.stringify(outbox)).toContain(res.body.trackingNumber);
+    });
+
+    it('accepts a shipped order (shipment can still be created)', async () => {
+      const order = await confirmedOrder(
+        customer.entity.id,
+        OrderStatus.Shipped,
+      );
+      await post(body(order.id)).expect(201);
+    });
+
+    it('returns 409 when the order already has a shipment', async () => {
+      const order = await confirmedOrder();
+      await post(body(order.id)).expect(201);
+      await post(body(order.id)).expect(409);
+    });
+
+    describe('supplier and driver phone', () => {
+      const supplier = (overrides: Record<string, any> = {}) =>
+        t.dataSource.getRepository(SupplierEntity).save(
+          t.dataSource.getRepository(SupplierEntity).create({
+            name: 'Green Feeds',
+            email: `s-${randomUUID()}@example.test`,
+            type: SupplierType.MANUFACTURER,
+            ...overrides,
+          }),
+        );
+      const stored = (id: string) =>
+        shipments().findOneOrFail({
+          where: { id },
+          relations: ['driver', 'supplier', 'createdBy'],
+        });
+
+      it('records the supplier on the shipment', async () => {
         const order = await confirmedOrder();
-        const driver = await seedDriver();
-        const res = await post(body(order.id, { driverId: driver.id })).expect(
+        const s = await supplier();
+        const res = await post(body(order.id, { supplierId: s.id })).expect(
+          201,
+        );
+        expect(res.body.supplier).toMatchObject({
+          id: s.id,
+          name: 'Green Feeds',
+        });
+        expect((await stored(res.body.id)).supplier.id).toBe(s.id);
+      });
+
+      it('404s on an unknown supplier and creates nothing', async () => {
+        const order = await confirmedOrder();
+        await post(body(order.id, { supplierId: randomUUID() })).expect(404);
+        expect(await shipments().count({ where: { orderId: order.id } })).toBe(
+          0,
+        );
+      });
+
+      it('404s on a deleted supplier and 409s on a suspended one', async () => {
+        const order = await confirmedOrder();
+        const gone = await supplier();
+        await t.dataSource.getRepository(SupplierEntity).softDelete(gone.id);
+        await post(body(order.id, { supplierId: gone.id })).expect(404);
+        const suspended = await supplier({ status: SupplierStatus.SUSPENDED });
+        await post(body(order.id, { supplierId: suspended.id })).expect(409);
+        expect(await shipments().count({ where: { orderId: order.id } })).toBe(
+          0,
+        );
+      });
+
+      it('rejects a non-uuid supplierId', async () => {
+        const order = await confirmedOrder();
+        await post(body(order.id, { supplierId: 'acme' })).expect(400);
+      });
+
+      it('creates the driver from a new phone number and assigns the shipment', async () => {
+        const order = await confirmedOrder();
+        const number = phone();
+        const res = await post(body(order.id, { driverPhone: number })).expect(
           201,
         );
         expect(res.body.status).toBe('assigned');
-        const stored = await shipments().findOneOrFail({
-          where: { id: res.body.id },
-          relations: ['driver'],
+        const row = await stored(res.body.id);
+        expect(row.driver).toMatchObject({ phone: number, name: null });
+        expect(await drivers().count({ where: { phone: number } })).toBe(1);
+        const driver = await drivers().findOneOrFail({
+          where: { id: row.driver.id },
+          relations: ['createdBy'],
         });
-        expect(stored.driver.id).toBe(driver.id);
-        const outbox = await t.dataSource.query(
-          `SELECT payload FROM "outbox_event" WHERE "type" = 'notification.send'`,
-        );
-        expect(JSON.stringify(outbox)).toContain(res.body.trackingNumber);
-      },
-    );
+        expect(driver.createdBy.id).toBe(superAdmin.entity.id);
+      });
 
-    it.failing(
-      'accepts a shipped order (shipment can still be created)',
-      async () => {
+      it('uses driverName when creating the driver', async () => {
+        const order = await confirmedOrder();
+        const res = await post(
+          body(order.id, { driverPhone: phone(), driverName: '  Ade Driver ' }),
+        ).expect(201);
+        expect((await stored(res.body.id)).driver.name).toBe('Ade Driver');
+      });
+
+      it('reuses an existing driver instead of creating a duplicate', async () => {
+        const existing = await seedDriver({ name: 'Known Driver' });
+        const before = await drivers().count();
+        const order = await confirmedOrder();
+        const res = await post(
+          body(order.id, { driverPhone: existing.phone, driverName: 'Other' }),
+        ).expect(201);
+        const row = await stored(res.body.id);
+        expect(row.driver.id).toBe(existing.id);
+        expect(row.driver.name).toBe('Known Driver');
+        expect(await drivers().count()).toBe(before);
+      });
+
+      it('matches the same number written as 0803.., 803.. or 234803..', async () => {
+        const existing = await seedDriver({ phone: '+2348031234567' });
+        const before = await drivers().count();
+        for (const variant of ['08031234567', '8031234567', '2348031234567']) {
+          const order = await confirmedOrder();
+          const res = await post(body(order.id, { driverPhone: variant }));
+          expect(res.status).toBe(201);
+          expect((await stored(res.body.id)).driver.id).toBe(existing.id);
+        }
+        expect(await drivers().count()).toBe(before);
+      });
+
+      it('stores a new driver phone in +234 form whatever way it was typed', async () => {
+        const order = await confirmedOrder();
+        const res = await post(
+          body(order.id, { driverPhone: '08051112222' }),
+        ).expect(201);
+        expect((await stored(res.body.id)).driver.phone).toBe('+2348051112222');
+      });
+
+      it('fills in a missing name on an existing driver but never overwrites one', async () => {
+        const nameless = await seedDriver({ name: null });
+        const order = await confirmedOrder();
+        await post(
+          body(order.id, {
+            driverPhone: nameless.phone,
+            driverName: 'Later Name',
+          }),
+        ).expect(201);
+        expect(
+          (await drivers().findOneByOrFail({ id: nameless.id })).name,
+        ).toBe('Later Name');
+      });
+
+      it('restores a soft-deleted driver with that phone', async () => {
+        const gone = await seedDriver();
+        await drivers().softDelete(gone.id);
+        const order = await confirmedOrder();
+        const res = await post(
+          body(order.id, { driverPhone: gone.phone }),
+        ).expect(201);
+        expect((await stored(res.body.id)).driver.id).toBe(gone.id);
+        expect(await drivers().findOneBy({ id: gone.id })).not.toBeNull();
+      });
+
+      it('creates only one driver when two shipments use a new phone at once', async () => {
+        const number = phone();
+        const [a, b] = await Promise.all([confirmedOrder(), confirmedOrder()]);
+        const results = await Promise.all([
+          post(body(a.id, { driverPhone: number })),
+          post(body(b.id, { driverPhone: number })),
+        ]);
+        expect(results.map((r) => r.status)).toEqual([201, 201]);
+        expect(await drivers().count({ where: { phone: number } })).toBe(1);
+      });
+
+      it('rejects driverId together with driverPhone, and a bad phone', async () => {
+        const order = await confirmedOrder();
+        const driver = await seedDriver();
+        await post(
+          body(order.id, { driverId: driver.id, driverPhone: phone() }),
+        ).expect(400);
+        await post(body(order.id, { driverPhone: '12345' })).expect(400);
+        expect(await shipments().count({ where: { orderId: order.id } })).toBe(
+          0,
+        );
+      });
+
+      it('creates no driver when the shipment itself is rejected', async () => {
         const order = await confirmedOrder(
           customer.entity.id,
-          OrderStatus.Shipped,
+          OrderStatus.Pending,
+        );
+        const number = phone();
+        await post(body(order.id, { driverPhone: number })).expect(409);
+        expect(await drivers().count({ where: { phone: number } })).toBe(0);
+      });
+
+      it('lists the supplier on shipments and order shipments', async () => {
+        const order = await confirmedOrder();
+        const s = await supplier();
+        await post(body(order.id, { supplierId: s.id })).expect(201);
+        const list = await request(server)
+          .get('/supply-chain/shipments')
+          .query({ search: '' })
+          .set(superAdmin.auth)
+          .expect(200);
+        expect(
+          list.body.data.find((x: any) => x.orderId === order.id).supplier.id,
+        ).toBe(s.id);
+        const byOrder = await request(server)
+          .get(`/supply-chain/admin/order/${order.id}/shipments`)
+          .set(superAdmin.auth)
+          .expect(200);
+        expect(byOrder.body[0].supplier.id).toBe(s.id);
+      });
+
+      describe('shipment notification', () => {
+        const eventsFor = async (trackingNumber: string) =>
+          (
+            await t.dataSource.query(
+              `SELECT payload FROM "outbox_event" WHERE payload::text LIKE $1`,
+              [`%${trackingNumber}%`],
+            )
+          ).map((r: any) => r.payload);
+
+        it('sends the customer an email and an SMS with the tracking number and driver', async () => {
+          const order = await confirmedOrder();
+          await t.dataSource.query(
+            `UPDATE orders SET "phoneNumber" = '+2348055550000' WHERE id = $1`,
+            [order.id],
+          );
+          const number = phone();
+          const res = await post(
+            body(order.id, { driverPhone: number }),
+          ).expect(201);
+          const events = await eventsFor(res.body.trackingNumber);
+          expect(events.map((e: any) => e.channel).sort()).toEqual([
+            'EMAIL',
+            'SMS',
+          ]);
+          const sms = events.find((e: any) => e.channel === 'SMS');
+          expect(sms.messageType).toBe('SHIPMENT_INITIATED');
+          expect(sms.recipient.phoneNumber).toBe('+2348055550000');
+          expect(sms.params).toMatchObject({
+            order_code: order.code,
+            tracking_code: res.body.trackingNumber,
+            courier_number: number.startsWith('+') ? number : `+${number}`,
+          });
+          const email = events.find((e: any) => e.channel === 'EMAIL');
+          expect(email.recipient.email).toBe(customer.entity.email);
+        });
+
+        it('falls back to the customer contact phone when the order has none', async () => {
+          const order = await confirmedOrder();
+          await t.dataSource.query(
+            `UPDATE "user" SET "contactPhone" = '+2348077770000' WHERE id = $1`,
+            [customer.entity.id],
+          );
+          const res = await post(body(order.id)).expect(201);
+          const sms = (await eventsFor(res.body.trackingNumber)).find(
+            (e: any) => e.channel === 'SMS',
+          );
+          expect(sms.recipient.phoneNumber).toBe('+2348077770000');
+          expect(sms.params.courier_number).toBe('To be assigned');
+        });
+
+        it('sends only the SMS for a guest order that has a phone number', async () => {
+          const order = await confirmedOrder();
+          await t.dataSource.query(
+            `UPDATE orders SET "userId" = NULL, "phoneNumber" = '+2348066660000' WHERE id = $1`,
+            [order.id],
+          );
+          const res = await post(body(order.id)).expect(201);
+          const events = await eventsFor(res.body.trackingNumber);
+          expect(events.map((e: any) => e.channel)).toEqual(['SMS']);
+        });
+      });
+
+      it('ships a guest order that has no customer account', async () => {
+        const order = await confirmedOrder();
+        await t.dataSource.query(
+          `UPDATE orders SET "userId" = NULL WHERE id = $1`,
+          [order.id],
         );
         await post(body(order.id)).expect(201);
-      },
-    );
-
-    it.failing(
-      'returns 409 when the order already has a shipment',
-      async () => {
-        // BUG: shipment has a unique index on orderId but createShipment never
-        // checks for an existing shipment, so the unique violation becomes a 500
-        // (supply-chain.service.ts:107-121).
-        const order = await confirmedOrder();
-        await post(body(order.id)).expect(201);
-        await post(body(order.id)).expect(409);
-      },
-    );
+      });
+    });
   });
 
   describe('GET /supply-chain/shipments', () => {

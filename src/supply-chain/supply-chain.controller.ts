@@ -4,6 +4,7 @@ import {
   Get,
   Body,
   Param,
+  ParseUUIDPipe,
   Patch,
   UseGuards,
   Delete,
@@ -20,6 +21,7 @@ import { AdminAuthGuard } from '../auth/guards/admin.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { ApiBody, ApiResponse } from '@nestjs/swagger';
 import { CreateDriverDto } from './dto/create-driver.dto';
+import { UpdateDriverDto } from './dto/update-driver.dto';
 import { Paginate, Paginated, PaginateQuery } from 'nestjs-paginate';
 import { DriverEntity } from './entities/driver.entity';
 import { UserAuthGuard } from '../auth/guards/user.guard';
@@ -51,6 +53,16 @@ export class SupplyChainController {
     @Paginate() query: PaginateQuery,
   ): Promise<Paginated<DriverEntity>> {
     return this.supplyChainService.listDrivers(query);
+  }
+
+  @Patch('drivers/:id')
+  @UseGuards(JwtAuthGuard, AdminAuthGuard, RolesGuard)
+  @RequiredPermissions('update_drivers')
+  async updateDriver(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateDriverDto,
+  ) {
+    return this.supplyChainService.updateDriver(id, body);
   }
 
   @Delete('drivers/:id')

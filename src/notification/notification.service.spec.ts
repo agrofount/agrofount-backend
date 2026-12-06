@@ -519,6 +519,56 @@ describe('NotificationService', () => {
       );
     });
 
+    it.each([
+      [
+        MessageTypes.PARTIAL_PAYMENT_RECEIVED_NOTIFICATION,
+        {
+          amount: 'NGN 4,000.00',
+          balance: 'NGN 6,000.00',
+          order_code: 'ORD-1',
+        },
+        'Agrofount: we received NGN 4,000.00 for order ORD-1. Balance: NGN 6,000.00. Please pay the balance to complete your payment.',
+      ],
+      [
+        MessageTypes.PAYMENT_RECEIVED_NOTIFICATION,
+        { amount: 'NGN 10,000.00' },
+        'Your payment of NGN 10,000.00 has been received successfully.',
+      ],
+      [
+        MessageTypes.SHIPMENT_INITIATED,
+        {
+          order_code: 'ORD-1',
+          tracking_code: 'AGF-1-2345',
+          courier_number: '+2348012345678',
+        },
+        'Agrofount: your order ORD-1 has been shipped. Tracking number: AGF-1-2345. Driver: +2348012345678.',
+      ],
+    ])(
+      'sends the %s SMS through the DND route with the right text',
+      async (messageType, params, text) => {
+        const { service, httpService } = setup({
+          httpService: {
+            post: jest
+              .fn()
+              .mockReturnValue(
+                of({ data: { code: 'ok', message_id: 'm-1', message: 'ok' } }),
+              ),
+          },
+        });
+        await service.sendNotification(
+          'SMS',
+          { userId: 'user-1', phoneNumber: '+2348012345678' },
+          messageType,
+          { userId: 'user-1', ...params },
+        );
+        expect(httpService.post).toHaveBeenCalledWith(
+          'https://api.ng.termii.com/api/sms/send',
+          expect.objectContaining({ sms: text, channel: 'dnd' }),
+          expect.anything(),
+        );
+      },
+    );
+
     it('keeps promotional campaign Termii SMS on the generic route with Agrofount', async () => {
       const { service, httpService } = setup({
         httpService: {
