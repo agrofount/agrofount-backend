@@ -141,16 +141,14 @@ export class ReportsService {
     return { recentReports, schedules, totalReports };
   }
 
-  async salesDashboard(requestedDays = 30) {
-    const days = [7, 30, 90].includes(requestedDays) ? requestedDays : 30;
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
-    const currentStart = new Date(end);
-    currentStart.setDate(currentStart.getDate() - days + 1);
-    currentStart.setHours(0, 0, 0, 0);
-    const previousEnd = new Date(currentStart.getTime() - 1);
-    const previousStart = new Date(currentStart);
-    previousStart.setDate(previousStart.getDate() - days);
+  async salesDashboard(requestedDays = 30, requestedYear?: number) {
+    const {
+      days,
+      end,
+      start: currentStart,
+      previousStart,
+      previousEnd,
+    } = this.dashboardRange(requestedDays, requestedYear);
 
     const orders = (await this.dataSource.query(
       `SELECT o.code, COALESCE(o."fullName", u.firstname || ' ' || u.lastname, 'Guest') AS customer,
@@ -183,11 +181,29 @@ export class ReportsService {
     >();
     const categoryMap = new Map<string, number>();
     const locationMap = new Map<string, number>();
+    const heatRegions = new Map<string, { count: number; value: number }>();
+    const heatPoints: { lat: number; lng: number }[] = [];
 
     current
       .filter((order) => order.paymentStatus === 'completed')
       .forEach((order) => {
         const state = this.salesLocation(order.address);
+        const lat = Number(order.address?.latitude);
+        const lng = Number(order.address?.longitude);
+        if (
+          Number.isFinite(lat) &&
+          Number.isFinite(lng) &&
+          Math.abs(lat) <= 90 &&
+          Math.abs(lng) <= 180 &&
+          (lat !== 0 || lng !== 0)
+        ) {
+          if (heatPoints.length < 5000) heatPoints.push({ lat, lng });
+        } else {
+          const region = heatRegions.get(state) ?? { count: 0, value: 0 };
+          region.count += 1;
+          region.value += Number(order.total || 0);
+          heatRegions.set(state, region);
+        }
         locationMap.set(
           state,
           (locationMap.get(state) ?? 0) + Number(order.total || 0),
@@ -251,6 +267,15 @@ export class ReportsService {
 
     return {
       period: { start: currentStart, end, days },
+      filterOptions: { years: await this.availableYears('orders') },
+      heatmap: {
+        regions: [...heatRegions.entries()].map(([state, region]) => ({
+          state,
+          count: region.count,
+          revenue: region.value,
+        })),
+        points: heatPoints,
+      },
       metrics: {
         totalSales: this.metric(
           currentMetrics.totalSales,
@@ -300,16 +325,10 @@ export class ReportsService {
   async customerDashboard(
     requestedDays = 30,
     filters: { state?: string; status?: string; activity?: string } = {},
+    requestedYear?: number,
   ) {
-    const days = [7, 30, 90].includes(requestedDays) ? requestedDays : 30;
-    const end = new Date();
-    end.setHours(23, 59, 59, 999);
-    const start = new Date(end);
-    start.setDate(start.getDate() - days + 1);
-    start.setHours(0, 0, 0, 0);
-    const previousEnd = new Date(start.getTime() - 1);
-    const previousStart = new Date(start);
-    previousStart.setDate(previousStart.getDate() - days);
+    const { days, end, start, previousStart, previousEnd } =
+      this.dashboardRange(requestedDays, requestedYear);
 
     const rows = (await this.dataSource.query(
       `SELECT u.id, u.firstname, u.lastname, u.email, u.phone, u.state, u.gender,
@@ -452,6 +471,14 @@ export class ReportsService {
       .sort((a, b) => b.count - a.count)
       .slice(0, 5);
 
+    const heatmap = {
+      regions: [...locationCounts.entries()].map(([state, count]) => ({
+        state,
+        count,
+      })),
+      points: [] as { lat: number; lng: number }[],
+    };
+
     const activityNames = [
       ['active', 'Active'],
       ['at-risk', 'At Risk'],
@@ -483,7 +510,9 @@ export class ReportsService {
 
     return {
       period: { start, end, days },
+      heatmap,
       filterOptions: {
+        years: await this.availableYears('user'),
         states: [
           ...new Set(rows.map((customer) => customer.state).filter(Boolean)),
         ].sort(),
@@ -714,6 +743,49 @@ export class ReportsService {
     if (type === ReportType.Customer) return this.customerReport(start, end);
     if (type === ReportType.Inventory) return this.inventoryReport();
     return this.careerReport(start, end);
+  }
+
+  /**
+   * Resolves the reporting window. A valid calendar year wins over `days`:
+   * it covers 1 Jan to 31 Dec (or to today for the current year) and is
+   * compared against the equally long window immediately before it.
+   */
+  private dashboardRange(requestedDays: number, requestedYear?: number) {
+    const today = new Date();
+    today.setHours(23, 59, 59, 999);
+    const year = Number(requestedYear);
+    const useYear =
+      Number.isInteger(year) && year >= 2000 && year <= today.getFullYear();
+
+    let end = new Date(today);
+    let start: Date;
+    let days: number;
+    if (useYear) {
+      start = new Date(year, 0, 1, 0, 0, 0, 0);
+      const yearEnd = new Date(year, 11, 31, 23, 59, 59, 999);
+      end = yearEnd < today ? yearEnd : end;
+      days = Math.round((end.getTime() - start.getTime()) / 86_400_000);
+    } else {
+      days = [7, 30, 90].includes(requestedDays) ? requestedDays : 30;
+      start = new Date(end);
+      start.setDate(start.getDate() - days + 1);
+      start.setHours(0, 0, 0, 0);
+    }
+    const previousEnd = new Date(start.getTime() - 1);
+    const previousStart = new Date(start);
+    previousStart.setDate(previousStart.getDate() - days);
+    return { days, end, start, previousStart, previousEnd };
+  }
+
+  private async availableYears(table: 'orders' | 'user') {
+    const [row] = (await this.dataSource.query(
+      `SELECT MIN(EXTRACT(YEAR FROM "createdAt"))::int AS first FROM ${
+        table === 'orders' ? 'orders' : '"user"'
+      } WHERE "deletedAt" IS NULL`,
+    )) as { first: number | null }[];
+    const current = new Date().getFullYear();
+    const first = Math.min(Math.max(row?.first ?? current, 2000), current);
+    return Array.from({ length: current - first + 1 }, (_, i) => current - i);
   }
 
   private salesItems(order: SalesDashboardOrder) {
