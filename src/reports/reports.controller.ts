@@ -42,8 +42,14 @@ export class ReportsController {
 
   @Get('sales-dashboard')
   @ApiOperation({ summary: 'Get live sales dashboard metrics and breakdowns' })
-  salesDashboard(@Query('days') days?: string) {
-    return this.reportsService.salesDashboard(Number(days) || 30);
+  salesDashboard(
+    @Query('days') days?: string,
+    @Query('year') year?: string,
+  ) {
+    return this.reportsService.salesDashboard(
+      Number(days) || 30,
+      Number(year) || undefined,
+    );
   }
 
   @Get('customer-dashboard')
@@ -55,12 +61,13 @@ export class ReportsController {
     @Query('state') state?: string,
     @Query('status') status?: string,
     @Query('activity') activity?: string,
+    @Query('year') year?: string,
   ) {
-    return this.reportsService.customerDashboard(Number(days) || 30, {
-      state,
-      status,
-      activity,
-    });
+    return this.reportsService.customerDashboard(
+      Number(days) || 30,
+      { state, status, activity },
+      Number(year) || undefined,
+    );
   }
 
   @Post('generate')
